@@ -1,0 +1,357 @@
+name: Priya IMAX
+
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: priya-calendar
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+
+    steps:
+      - name: Read BookMyShow calendar
+        continue-on-error: true
+        run: |
+          python3 -m venv /tmp/priya
+          /tmp/priya/bin/pip install -q playwright==1.55.0
+          /tmp/priya/bin/python - <<'PY'
+          import json, datetime as dt, shutil
+          from playwright.sync_api import sync_playwright
+
+          today = dt.datetime.now(
+              dt.timezone(dt.timedelta(hours=5, minutes=30))
+          ).date()
+
+          base = 'https://in.bookmyshow.com/cinemas/NCR/pvr-imax-with-laser-priya-delhi/buytickets/PVPU/'
+
+          def scan(page, today):
+              labels = {}
+
+              for n in range(32):
+                  d = today + dt.timedelta(days=n)
+                  labels[d.strftime('%a%-d%b').lower()] = d.strftime('%Y%m%d')
+
+              return page.evaluate(r"""labels => {
+                if (!/Priya\s*:?\s*Delhi/i.test(document.body.innerText))
+                  return {};
+
+                const dates = {};
+                const conflict = new Set();
+
+                const clean = x => x
+                  .replace(/\s/g,'')
+                  .toLowerCase()
+                  .replace(/^([a-z]{3})0/,'$1');
+
+                for (const e of document.querySelectorAll(
+                  'div,li,a,button,span,p,[role=button]'
+                )) {
+                  if (
+                    e.childElementCount > 8 ||
+                    e.textContent.length > 60 ||
+                    !e.getClientRects().length
+                  ) continue;
+
+                  const k = labels[clean(e.textContent)];
+                  if (!k) continue;
+
+                  let on = false;
+                  let off = false;
+
+                  for (
+                    let x = e;
+                    x && clean(x.textContent) === clean(e.textContent);
+                    x = x.parentElement
+                  ) {
+                    const s = getComputedStyle(x);
+
+                    if (
+                      x.matches(':disabled,[aria-disabled=true],[data-disabled=true],.disabled,[inert]') ||
+                      s.cursor === 'not-allowed' ||
+                      s.pointerEvents === 'none' ||
+                      Number(s.opacity) < 0.8
+                    ) off = true;
+
+                    if (
+                      x.matches('a[href],button,[aria-selected=true],[aria-disabled=false]') ||
+                      s.cursor === 'pointer'
+                    ) on = true;
+                  }
+
+                  if (!off && !on) continue;
+
+                  const v = off ? 'off' : 'on';
+
+                  if (dates[k] && dates[k] !== v)
+                    conflict.add(k);
+
+                  dates[k] = v;
+                }
+
+                for (const k of conflict)
+                  delete dates[k];
+
+                return dates;
+              }""", labels)
+
+          def run():
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch(
+                      executable_path=shutil.which('google-chrome')
+                      or shutil.which('chromium')
+                  )
+
+                  page = browser.new_page(
+                      viewport={'width': 1600, 'height': 950},
+                      timezone_id='Asia/Kolkata',
+                      locale='en-IN'
+                  )
+
+                  response = page.goto(
+                      base + today.strftime('%Y%m%d'),
+                      wait_until='domcontentloaded',
+                      timeout=35000
+                  )
+
+                  if (
+                      not response
+                      or response.status != 200
+                      or '/PVPU/' not in page.url
+                  ):
+                      raise ValueError('BookMyShow unavailable')
+
+                  page.wait_for_timeout(4500)
+
+                  dates = scan(page, today)
+
+                  print('Detected calendar:', dates)
+
+                  if len(dates) < 2 or 'on' not in dates.values():
+                      raise ValueError('Calendar detection failed')
+
+                  return dates
+
+          try:
+              result = run()
+          except Exception as e:
+              print('Calendar error:', str(e))
+              result = {}
+
+          with open('result.json', 'w') as f:
+              json.dump(result, f)
+          PY
+
+      - name: Send Telegram alerts and remember dates
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        shell: python
+        run: |
+          import os
+          import datetime as dt
+          import json
+          import base64
+          import urllib.request as u
+          import urllib.error as err
+
+          env = os.environ
+
+          def api(url, data=None, headers=None, method=None):
+              req = u.Request(
+                  url,
+                  json.dumps(data).encode() if data else None,
+                  {
+                      'Content-Type': 'application/json',
+                      **(headers or {})
+                  },
+                  method=method
+              )
+
+              with u.urlopen(req, timeout=18) as r:
+                  return json.load(r)
+
+          def tg(method, **args):
+              try:
+                  return api(
+                      'https://api.telegram.org/bot'
+                      + env['BOT_TOKEN']
+                      + '/'
+                      + method,
+                      args
+                  )['result']
+              except Exception:
+                  raise SystemExit(
+                      'Telegram failed. Check BOT_TOKEN and CHAT_ID.'
+                  ) from None
+
+          def update(state, days, today):
+              mem = {
+                  k: v
+                  for k, v in state.get('dates', {}).items()
+                  if k >= today
+              }
+
+              opened = []
+
+              for k, v in sorted(days.items()):
+                  if v == 'off' and k > today:
+                      mem.setdefault(k, 'waiting')
+
+                  if v == 'on' and mem.get(k) == 'waiting':
+                      opened.append(k)
+                      mem[k] = 'sent'
+
+              pending = sorted(
+                  k for k, v in mem.items()
+                  if v == 'waiting'
+              )
+
+              failed = not days or any(
+                  k not in days for k in pending
+              )
+
+              return {
+                  'dates': mem,
+                  'failed': failed
+              }, opened, pending
+
+          def main():
+              if not env.get('BOT_TOKEN'):
+                  raise SystemExit('Set BOT_TOKEN secret.')
+
+              if not env.get('CHAT_ID'):
+                  if env['GITHUB_EVENT_NAME'] != 'workflow_dispatch':
+                      return
+
+                  ids = set()
+
+                  for item in tg('getUpdates', limit=100):
+                      m = item.get('message', {})
+
+                      if (
+                          m.get('text') == '/id'
+                          and m['chat']['type'] == 'private'
+                      ):
+                          ids.add(m['chat']['id'])
+
+                  if not ids:
+                      raise SystemExit(
+                          'Send /id to your Telegram bot first.'
+                      )
+
+                  for i in ids:
+                      tg(
+                          'sendMessage',
+                          chat_id=i,
+                          text='Your CHAT_ID is ' + str(i)
+                      )
+
+                  return
+
+              path = (
+                  env['GITHUB_API_URL']
+                  + '/repos/'
+                  + env['GITHUB_REPOSITORY']
+                  + '/contents/priya-state.json'
+              )
+
+              headers = {
+                  'Authorization': 'Bearer ' + env['GH_TOKEN']
+              }
+
+              payload = {}
+
+              try:
+                  file = api(path, headers=headers)
+                  payload['sha'] = file['sha']
+                  old = json.loads(
+                      base64.b64decode(file['content'])
+                  )
+              except err.HTTPError as e:
+                  if e.code != 404:
+                      raise
+                  old = {}
+
+              today = dt.datetime.now(
+                  dt.timezone(dt.timedelta(hours=5, minutes=30))
+              ).strftime('%Y%m%d')
+
+              try:
+                  with open('result.json') as f:
+                      days = json.load(f)
+              except Exception:
+                  days = {}
+
+              new, opened, pending = update(old, days, today)
+
+              def label(k):
+                  return dt.datetime.strptime(
+                      k, '%Y%m%d'
+                  ).strftime('%a, %d %b %Y')
+
+              base = 'https://in.bookmyshow.com/cinemas/NCR/pvr-imax-with-laser-priya-delhi/buytickets/PVPU/'
+
+              if (
+                  opened
+                  or old.get('failed') != new['failed']
+                  or env['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+              ):
+                  lines = ['🎬 Priya IMAX Delhi']
+
+                  for k in opened:
+                      lines.extend([
+                          '🚨 Date enabled: ' + label(k),
+                          base + k
+                      ])
+
+                  if new['failed']:
+                      lines.append(
+                          '⚠️ Unable to verify calendar. Retrying on next run.'
+                      )
+                      lines.append(base + today)
+
+                  elif pending:
+                      lines.append(
+                          '👀 Next watch: ' + label(pending[0])
+                      )
+
+                  else:
+                      lines.append(
+                          'Calendar readable. Waiting for disabled dates.'
+                      )
+
+                  tg(
+                      'sendMessage',
+                      chat_id=env['CHAT_ID'],
+                      text='\n'.join(lines),
+                      disable_web_page_preview=True
+                  )
+
+              if new != old:
+                  payload.update(
+                      message='Update Priya calendar state',
+                      content=base64.b64encode(
+                          json.dumps(new, indent=2).encode()
+                      ).decode()
+                  )
+
+                  api(path, payload, headers, 'PUT')
+
+              print(
+                  'Calendar unavailable'
+                  if new['failed']
+                  else 'Calendar checked'
+              )
+
+          main()
