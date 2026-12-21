@@ -234,6 +234,7 @@ jobs:
                   if env['GITHUB_EVENT_NAME'] != 'workflow_dispatch':
                       return
 
+                  print("Bot username:", tg("getMe")["username"])
                   ids = set()
 
                   for item in tg('getUpdates', limit=100):
