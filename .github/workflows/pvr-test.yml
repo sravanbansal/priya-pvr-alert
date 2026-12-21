@@ -1,0 +1,68 @@
+name: PVR Access Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+
+    steps:
+      - name: Test PVR Website
+        run: |
+          pip install playwright
+
+          python <<'PY'
+          from playwright.sync_api import sync_playwright
+          import shutil
+
+          url = "https://www.pvrcinemas.com/moviesessions/Delhi-NCR/DUNE-PART-THREE/35313"
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(
+                  executable_path=shutil.which("google-chrome")
+              )
+
+              page = browser.new_page(
+                  viewport={"width": 1600, "height": 950},
+                  timezone_id="Asia/Kolkata"
+              )
+
+              response = page.goto(
+                  url,
+                  wait_until="domcontentloaded",
+                  timeout=60000
+              )
+
+              print("HTTP Status:", response.status if response else None)
+
+              page.wait_for_timeout(15000)
+
+              print("Page title:", page.title())
+
+              calendar = page.locator(
+                  ".calnder-current.fordesktop"
+              )
+
+              print("Calendar:", calendar.all_inner_texts())
+
+              cinemas = page.locator(".p-accordion-tab")
+
+              print("Total cinemas:", cinemas.count())
+
+              priya = cinemas.filter(has_text="Priya Delhi")
+
+              print("Priya cinemas:", priya.count())
+
+              if priya.count():
+                  print("SUCCESS!")
+                  print(priya.first.inner_text())
+              else:
+                  print("Priya cinema not detected")
+
+              browser.close()
+          PY
